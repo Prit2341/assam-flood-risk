@@ -1,7 +1,8 @@
-"""Paired containing-cell flood extent and four-gauge rise checks for B1."""
+"""Paired flood extent and four-gauge rise checks for same-mesh rainfall pilots."""
 from pathlib import Path
 import importlib.util
 import json
+import sys
 import h5py
 import numpy as np
 import pandas as pd
@@ -12,14 +13,16 @@ from shapely.geometry import Polygon
 
 ROOT = Path(__file__).resolve().parents[2]
 R = ROOT/'digital_twin/sivasagar/results'
-OUT = R/'rain_b1'
+pilot = sys.argv[1] if len(sys.argv) > 1 else 'rain_b1'
+run_tag = {'rain_b1': 'rainb1', 'intensity_loss': 'intensityloss'}[pilot]
+OUT = R/pilot
 TS = 'Results/Unsteady/Output/Output Blocks/Base Output/Unsteady Time Series'
 GEO = 'Geometry/2D Flow Areas/Sivasagar_Domain'
 spec = importlib.util.spec_from_file_location('scorer',Path(__file__).with_name('05_score.py'))
 score = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(score)
 files = dict(control=R/'c600_d4_gridimerg_r30_0705_432h.p01.hdf',
-             rain_b1=R/'c600_d4_gridrainb1_r30_0705_432h.p01.hdf')
+             **{pilot: R/f'c600_d4_grid{run_tag}_r30_0705_432h.p01.hdf'})
 metadata = {}
 with h5py.File(files['control']) as f:
     vertices = f[f'{GEO}/Cells FacePoint Indexes'][:]
@@ -31,6 +34,19 @@ for label,path in files.items():
         assert np.array_equal(points,f[f'{GEO}/FacePoints Coordinate'][:])
         assert np.allclose(f[f"{GEO}/Cells Center Manning's n"][:][real],.04)
         metadata[label] = dict(mass_error_percent=float(f['Results/Unsteady/Summary/Volume Accounting'].attrs['Error Percent']))
+        if pilot == 'intensity_loss':
+            times = score.hdf_times(f).as_unit('ns')
+            assert times.equals(pd.date_range('2026-07-05', '2026-07-23', freq='h'))
+            series = f[f'{TS}/2D Flow Areas/Sivasagar_Domain']
+            surfaces = series['Water Surface']
+            assert len(surfaces) == len(times)
+            assert np.isfinite(surfaces[:, :][:, real]).all()
+            area = f[f'{GEO}/Cells Surface Area'][:][real].astype(float)
+            rain = series['Cell Cumulative Precipitation Depth'][-1, :][real]
+            metadata[label]['native_applied_rain_m3'] = float(area @ rain / 1000)
+if pilot == 'intensity_loss':
+    rain_ratio = metadata[pilot]['native_applied_rain_m3'] / metadata['control']['native_applied_rain_m3']
+    assert abs(rain_ratio - 1) <= .005, f'Native rain volume ratio failed: {rain_ratio:.6f}'
 rows = []
 for scene in ['2026-07-17','2026-07-22']:
     tag,when = score.SCENES[scene]
@@ -84,12 +100,16 @@ for code,name in names.items():
 gauges = pd.DataFrame(gauge_rows)
 gauges.to_csv(OUT/'stage_rise_scores.csv',index=False)
 e = extent.pivot(index='scene',columns='arm',values='CSI')
-delta = e.rain_b1-e.control
+delta = e[pilot]-e.control
 errors = gauges.groupby('arm').absolute_rise_error_m.mean()
 checks = dict(mean_CSI_gain_001=bool(delta.mean() >= .01),
     neither_scene_degrades_over001=bool((delta >= -.01).all()),
-    mean_stage_rise_error_decreases=bool(errors.rain_b1 < errors.control),
-    numerical_mass_error_below01pct=bool(abs(metadata['rain_b1']['mass_error_percent']) < .1))
+    numerical_mass_error_below01pct=bool(abs(metadata[pilot]['mass_error_percent']) < .1))
+if pilot == 'intensity_loss':
+    checks['mean_stage_rise_error_reduced_10pct'] = bool(errors[pilot] <= .9 * errors.control)
+    checks['native_rain_volume_within_half_percent'] = bool(abs(rain_ratio - 1) <= .005)
+else:
+    checks['mean_stage_rise_error_decreases'] = bool(errors[pilot] < errors.control)
 report = dict(metadata=metadata,CSI_gain_by_scene=delta.to_dict(),
     mean_CSI_gain=float(delta.mean()),mean_absolute_rise_error_m=errors.to_dict(),
     checks=checks,pilot_pass=all(checks.values()),G1_pass=False,
