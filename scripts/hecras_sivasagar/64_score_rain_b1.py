@@ -1,4 +1,4 @@
-"""Paired flood extent and four-gauge rise checks for same-mesh rainfall pilots."""
+"""Paired flood extent and four-gauge rise checks for same-mesh pilots."""
 from pathlib import Path
 import importlib.util
 import json
@@ -14,7 +14,8 @@ from shapely.geometry import Polygon
 ROOT = Path(__file__).resolve().parents[2]
 R = ROOT/'digital_twin/sivasagar/results'
 pilot = sys.argv[1] if len(sys.argv) > 1 else 'rain_b1'
-run_tag = {'rain_b1': 'rainb1', 'intensity_loss': 'intensityloss'}[pilot]
+run_tag = {'rain_b1': 'rainb1', 'intensity_loss': 'intensityloss',
+           'landcover_roughness': 'landcoverroughness_faces'}[pilot]
 OUT = R/pilot
 TS = 'Results/Unsteady/Output/Output Blocks/Base Output/Unsteady Time Series'
 GEO = 'Geometry/2D Flow Areas/Sivasagar_Domain'
@@ -23,6 +24,11 @@ score = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(score)
 files = dict(control=R/'c600_d4_gridimerg_r30_0705_432h.p01.hdf',
              **{pilot: R/f'c600_d4_grid{run_tag}_r30_0705_432h.p01.hdf'})
+if pilot == 'landcover_roughness':
+    files['intensity_loss'] = R/'c600_d4_gridintensityloss_r30_0705_432h.p01.hdf'
+    spec = importlib.util.spec_from_file_location('roughness', Path(__file__).with_name('86_build_landcover_roughness.py'))
+    roughness = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(roughness)
 metadata = {}
 with h5py.File(files['control']) as f:
     vertices = f[f'{GEO}/Cells FacePoint Indexes'][:]
@@ -32,9 +38,12 @@ for label,path in files.items():
     with h5py.File(path) as f:
         assert np.array_equal(vertices,f[f'{GEO}/Cells FacePoint Indexes'][:])
         assert np.array_equal(points,f[f'{GEO}/FacePoints Coordinate'][:])
-        assert np.allclose(f[f"{GEO}/Cells Center Manning's n"][:][real],.04)
         metadata[label] = dict(mass_error_percent=float(f['Results/Unsteady/Summary/Volume Accounting'].attrs['Error Percent']))
-        if pilot == 'intensity_loss':
+        if label == 'landcover_roughness':
+            metadata[label]['native_roughness'] = roughness.verify_geometry(files['intensity_loss'], path)
+        else:
+            assert np.allclose(f[f"{GEO}/Cells Center Manning's n"][:][real],.04)
+        if pilot != 'rain_b1':
             times = score.hdf_times(f).as_unit('ns')
             assert times.equals(pd.date_range('2026-07-05', '2026-07-23', freq='h'))
             series = f[f'{TS}/2D Flow Areas/Sivasagar_Domain']
@@ -44,8 +53,9 @@ for label,path in files.items():
             area = f[f'{GEO}/Cells Surface Area'][:][real].astype(float)
             rain = series['Cell Cumulative Precipitation Depth'][-1, :][real]
             metadata[label]['native_applied_rain_m3'] = float(area @ rain / 1000)
-if pilot == 'intensity_loss':
-    rain_ratio = metadata[pilot]['native_applied_rain_m3'] / metadata['control']['native_applied_rain_m3']
+if pilot != 'rain_b1':
+    rain_reference = 'intensity_loss' if pilot == 'landcover_roughness' else 'control'
+    rain_ratio = metadata[pilot]['native_applied_rain_m3'] / metadata[rain_reference]['native_applied_rain_m3']
     assert abs(rain_ratio - 1) <= .005, f'Native rain volume ratio failed: {rain_ratio:.6f}'
 rows = []
 for scene in ['2026-07-17','2026-07-22']:
@@ -105,7 +115,7 @@ errors = gauges.groupby('arm').absolute_rise_error_m.mean()
 checks = dict(mean_CSI_gain_001=bool(delta.mean() >= .01),
     neither_scene_degrades_over001=bool((delta >= -.01).all()),
     numerical_mass_error_below01pct=bool(abs(metadata[pilot]['mass_error_percent']) < .1))
-if pilot == 'intensity_loss':
+if pilot != 'rain_b1':
     checks['mean_stage_rise_error_reduced_10pct'] = bool(errors[pilot] <= .9 * errors.control)
     checks['native_rain_volume_within_half_percent'] = bool(abs(rain_ratio - 1) <= .005)
 else:
@@ -114,6 +124,12 @@ report = dict(metadata=metadata,CSI_gain_by_scene=delta.to_dict(),
     mean_CSI_gain=float(delta.mean()),mean_absolute_rise_error_m=errors.to_dict(),
     checks=checks,pilot_pass=all(checks.values()),G1_pass=False,
     note='Exploratory calibration-period pilot; independent event/year still required. Stage-rise test avoids a constant datum offset but station-to-channel placement remains approximate.')
+if pilot == 'landcover_roughness':
+    roughness_gain = e[pilot] - e['intensity_loss']
+    checks['mean_CSI_gain_vs_intensity_loss_positive'] = bool(roughness_gain.mean() > 0)
+    report['CSI_gain_vs_intensity_loss_by_scene'] = roughness_gain.to_dict()
+    report['mean_CSI_gain_vs_intensity_loss'] = float(roughness_gain.mean())
+    report['pilot_pass'] = all(checks.values())
 (OUT/'hydraulic_verdict.json').write_text(json.dumps(report,indent=2))
 print(extent.to_string(index=False))
 print(gauges.to_string(index=False))
