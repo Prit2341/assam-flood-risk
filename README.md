@@ -2,7 +2,9 @@
 
 A flood-risk digital-twin project for Assam, India, combining rainfall modelling, flood susceptibility, HEC-RAS hydraulic simulation and a learned flood surrogate.
 
-**Status (2026-11-17)**: The active task is improving the **Sivasagar HEC-RAS teacher against observed floods**. The GNN student baseline is complete; teacher validation remains unresolved. The 100 m channel-mesh experiment was running at the last process check (15:20 IST, 17 November), with no completed accuracy verdict. Rainfall model v1 remains frozen (`releases/rainfall_v1/`), and H6 remains the working dynamic-susceptibility model. The four-district work described below is the earlier project scope; current hydraulic investigation is focused on Sivasagar.
+**Status (2026-11-17)**: The active task is improving the **Sivasagar HEC-RAS teacher against observed floods**. The GNN student baseline is complete; teacher validation remains unresolved. C3fast and raw-terrain+IMERG D1 both completed and failed their registered accuracy criteria. The subsequent four-gauge geometry audit is complete; the teacher is unchanged. Rainfall model v1 remains frozen (`releases/rainfall_v1/`), and H6 remains the working dynamic-susceptibility model. The four-district work described below is the earlier project scope; current hydraulic investigation is focused on Sivasagar.
+
+**18 November 2026 update.** Teacher validation resumed with an official-records audit. A reported 50 m Jhanji breach lies about 68 m outside the active meshes, and the July 22 evaluation scene has no valid pixels within 2 km of the site. Two remote CWC gauge series were verified, but local outlet stage and a common elevation reference are still needed. The NASA SWOT reaches checked have no dated observations during 17–22 July. [Current task](TASK.md)
 
 ## Current Task — Sivasagar Teacher Improvement
 
@@ -13,21 +15,25 @@ The teacher is HEC-RAS itself. Saved result metadata verifies that it uses the f
 | Student baseline | Complete. Official student: f1, with flood-extent CSI approximately 0.44 against the teacher; a second seed passed the registered confirmation criterion. This is not accuracy against observed floods. |
 | Teacher against observations | Unresolved; the G1 flood-extent CSI target of 0.30 has not been met on the exploratory multi-scene evaluation. |
 | Ridge-aligned mesh and gauge-rain correction | Tested separately and rejected under their registered pilot criteria. |
-| C3fast: 100 m river-channel mesh | 44,891 real cells; full 432-hour rerun started 17 November through RAS Commander. Last checked running at 15:20 IST; no completed scoring verdict at this update. |
+| C3fast: 100 m river-channel mesh | Completed and rejected, 17 November 16:12 IST. Mean CSI change -0.00178; gauge-rise error improves 13.75%, mainly at Bihubar. Successful 432-hour computation in 5,833 s; no adoption. |
 | Numerical audit | Full equations already active. Some IMERG hourly snapshots hit the iteration limit, but the raw-terrain run still misses the river rise with few such flags. These snapshots are not a census of internal solver steps. |
 | River-rise audit | Across July 15–23, all five checked saved configurations produce smaller maximum 24-hour rises than observed at all four gauges, including the 1 km cell-center sensitivity envelope. A timing shift within that window alone cannot recover the missing rise. |
-| Possible next comparison | Raw terrain with IMERG rainfall: no combined case found among the 26 usable July-checkpoint files in the saved inventory. Assess C3 first; register an isolated test before running this combination. |
+| D1: raw terrain with IMERG | Completed16:35:55IST and rejected. Early false alarms decrease, but late observed flood hits decrease sharply. No adoption or student retraining. |
+| Gauge geometry audit | Complete. Local mesh/terrain connection differences measured at two gauges; instantaneous modeled paths mapped. Official plan supplies 17 sluice locations, but gate dimensions, event operation and vertical ties remain unresolved. |
 
-**Next action:** finish and score C3fast against the original IMERG control. The registered pilot requires mean July 17/22 CSI gain of at least 0.01, neither scene declining by more than 0.01, at least 10% lower mean absolute river-rise error across four fixed gauge points, finite full-duration output, and mass error below 0.1%. A successful pilot still needs independent-event validation before adoption or student retraining.
+**Latest result (16:35:55 IST, 17 November):** raw-terrain + IMERG test D1 completed and was rejected. July17 CSI improves0.0788->0.1012, but July22 falls0.3503->0.1894; mean change-0.06925. Gauge-rise error improves11.86%, insufficient to pass all criteria. Inputs and full output passed checks. Teacher/student unchanged; this pipeline has finished and its cutoff timer is disarmed. The registered pilot requires mean July 17/22 CSI gain of at least 0.01, neither scene declining by more than 0.01, at least 10% lower mean absolute river-rise error across four fixed gauge points, finite full-duration output, and mass error below 0.1%. A successful pilot still needs independent-event validation before adoption or student retraining.
 
 **Data constraints:** July CWC stage and rain records were recovered and cross-checked against the primary API. No July discharge was found in the retrieved local-gauge records. Surveyed bathymetry remains unavailable; downloaded model/altimetry-derived rating and bathymetry priors have unresolved location, datum and interpretation issues and have not been applied.
 
-**Run handling:** use RAS Commander, without computer-use/screen monitoring. The 16 November run was stopped incomplete at the user's cutoff; the 17 November run is a new full rerun. Partial HDF output must not be treated as a completed experiment. No deadline for 17 November has been stated.
+**Current next step** is to obtain structure drawings, July operating records, surveyed cross-sections and benchmark elevations for the named Dikhow and Desang reaches. The [gauge geometry review](docs/gauge_geometry_review_2026-11-17.md) and [task log](TASK.md) identify the priority sites and the validation criteria.
+
+**Run handling:** use RAS Commander, without computer-use/screen monitoring. The 16 November run was stopped incomplete at the user's cutoff; the 17 November run is a new full rerun. Partial HDF output must not be treated as a completed experiment. The user set a 17:55 IST cutoff for 17 November; prepare cancellation before that deadline and record the actual stop time.
 
 Current handoff and evidence:
 
 - [TASK.md](TASK.md): current tasks, decisions and chronological progress.
 - [17 November investigation](docs/teacher_diagnostics_2026-11-17.md): solver, rise-timing and saved-input audits; scripts 72–74.
+- [Four-gauge geometry review](docs/gauge_geometry_review_2026-11-17.md): cross-sections, connection paths and verified official local records; scripts 78–83.
 - [Routing investigation and cutoff handoff](docs/channel_routing_review_2026-11-16.md): C3 design, verified build and previous stop record.
 - [Research and experiment register](docs/teacher_improvement_review_2026-11-16.md): literature, earlier tests and detailed caveats.
 - [C3fast outputs](digital_twin/sivasagar/results/channel_c3fast/): build and logs; completion is recorded by `pipeline_complete.json` and `hydraulic_verdict.json` when available.

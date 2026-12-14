@@ -12,6 +12,8 @@ h = ROOT / "digital_twin" / "sivasagar" / f"hecras_c600_d4_grid_{name}"; RES = R
 t0 = pd.Timestamp(sys.argv[3] if len(sys.argv) > 3 else "2026-07-05 00:00"); rio.set_simulation_window(h / "Sivasagar_2D.p01", t0, t0 + pd.Timedelta(hours=hours))
 ras = init_ras_project(str(h), "7.0.1"); t = time.time()
 ok = RasCmdr.compute_plan("01", ras_object=ras, verify=True, dialog_watchdog=False); wall = time.time() - t
+if not ok:
+    raise RuntimeError(f'HEC-RAS did not complete successfully for {name}; incomplete output will not be copied or scored')
 out = RES / f"c600_d4_grid{name}_r30_{t0:%m%d}_{hours}h.p01.hdf"; shutil.copy(h / "Sivasagar_2D.p01.hdf", out)
 pd.DataFrame([dict(name=out.stem, cell=600, depth=4, ratio=0.3, start=str(t0), hours=hours, wall_s=round(wall, 1), ok=ok)]).to_csv(
     RES / "run_log.csv", mode="a", header=False, index=False)

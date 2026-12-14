@@ -1,4 +1,4 @@
-"""Registered paired extent and gauge-rise checks for the changed C3 mesh."""
+"""Registered paired checks for the C3 mesh or D1 raw-terrain experiment."""
 from pathlib import Path
 import importlib.util
 import json
@@ -14,8 +14,9 @@ from shapely.geometry import Polygon
 ROOT = Path(__file__).resolve().parents[2]
 R = ROOT/'digital_twin/sivasagar/results'
 label = sys.argv[1] if len(sys.argv)>1 else 'channelc3'
-assert label in ['channelc3','channelc3fast']
-OUT = R/('channel_c3' if label == 'channelc3' else 'channel_c3fast')
+assert label in ['channelc3','channelc3fast','rawimergd1']
+candidate = 'raw_imerg_d1' if label == 'rawimergd1' else 'channel_c3'
+OUT = R/({'channelc3':'channel_c3','channelc3fast':'channel_c3fast','rawimergd1':'raw_imerg_d1'}[label])
 TS = 'Results/Unsteady/Output/Output Blocks/Base Output/Unsteady Time Series'
 GEO = 'Geometry/2D Flow Areas/Sivasagar_Domain'
 def module(filename,name):
@@ -23,8 +24,24 @@ def module(filename,name):
     m = importlib.util.module_from_spec(s);s.loader.exec_module(m);return m
 score = module('05_score.py','score')
 ownership = module('52_audit_map_ownership.py','ownership')
-files = dict(control=R/'c600_d4_gridimerg_r30_0705_432h.p01.hdf',
-             channel_c3=R/f'c600_d4_grid{label}_r30_0705_432h.p01.hdf')
+files = dict(control=R/'c600_d4_gridimerg_r30_0705_432h.p01.hdf')
+files[candidate] = R/f'c600_d4_grid{label}_r30_0705_432h.p01.hdf'
+if label == 'rawimergd1':
+    with h5py.File(files[candidate]) as d1, h5py.File(files['control']) as control, h5py.File(R/'c600_d4_r30_0705_432h_raw.p01.hdf') as raw:
+        for dataset in ['Cells FacePoint Indexes', 'FacePoints Coordinate', 'Cells Center Coordinate']:
+            assert np.array_equal(d1[f'{GEO}/{dataset}'][:], control[f'{GEO}/{dataset}'][:]), f'D1 mesh changed: {dataset}'
+        real_d1 = np.flatnonzero((d1[f'{GEO}/Cells FacePoint Indexes'][:] >= 0).sum(axis=1) >= 3)
+        assert np.allclose(d1[f'{GEO}/Cells Minimum Elevation'][:][real_d1], raw[f'{GEO}/Cells Minimum Elevation'][:][real_d1], rtol=0, atol=1e-4), 'D1 real-cell terrain minima do not match raw terrain'
+        for dataset in ['Cells Volume Elevation Info','Cells Volume Elevation Values','Faces Area Elevation Info','Faces Area Elevation Values']:
+            a, b = d1[f'{GEO}/{dataset}'][:], raw[f'{GEO}/{dataset}'][:]
+            if 'Info' in dataset:
+                assert np.array_equal(a, b), f'D1 raw table indexes differ: {dataset}'
+            else:
+                assert a.shape == b.shape and np.allclose(a, b, rtol=1e-6, atol=1e-4), f'D1 raw property tables differ beyond floating-point tolerance: {dataset}'
+        rain_key = f'{TS}/2D Flow Areas/Sivasagar_Domain/Cell Cumulative Precipitation Depth'
+        assert d1[rain_key].shape == control[rain_key].shape
+        for i in range(0, len(control[rain_key]), 64):
+            assert np.allclose(d1[rain_key][i:i+64], control[rain_key][i:i+64], rtol=0, atol=1e-4), 'D1 applied rain changed'
 metadata = {}
 for arm,path in files.items():
     with h5py.File(path) as f:
@@ -122,13 +139,13 @@ gauges = pd.DataFrame(gauge_rows)
 gauges.to_csv(OUT/'stage_rise_scores.csv',index=False)
 pd.DataFrame(neighborhoods).to_csv(OUT/'stage_rise_neighborhoods.csv',index=False)
 p = extent.pivot(index='scene',columns='arm',values='CSI')
-gain = p.channel_c3-p.control
+gain = p[candidate]-p.control
 errors = gauges.groupby('arm').absolute_rise_error_m.mean()
 checks = dict(mean_CSI_gain_001=bool(gain.mean() >= .01),neither_scene_degrades_over001=bool((gain >= -.01).all()),
-    mean_stage_rise_error_reduced10pct=bool(errors.channel_c3 <= .9*errors.control),
-    numerical_mass_error_below01pct=bool(abs(metadata['channel_c3']['mass_error_percent']) < .1))
+    mean_stage_rise_error_reduced10pct=bool(errors[candidate] <= .9*errors.control),
+    numerical_mass_error_below01pct=bool(abs(metadata[candidate]['mass_error_percent']) < .1))
 report = dict(metadata=metadata,CSI_gain_by_scene=gain.to_dict(),mean_CSI_gain=float(gain.mean()),
     mean_absolute_rise_error_m=errors.to_dict(),checks=checks,pilot_pass=all(checks.values()),G1_pass=False,
-    note='Exploratory mesh test with identical forcing/terrain; independent event required. Gauge coordinates kept identical to previous diagnostics; exact bank alignment/vertical datum remain uncertain. Nearby1km rise envelopes are secondary mapping sensitivity only and do not change registered point-based gates.')
+    experiment=label, note=('Exploratory raw-terrain test with identical mesh/forcing. ' if label == 'rawimergd1' else 'Exploratory mesh test with identical forcing/terrain. ') + 'Independent event required. Gauge coordinates kept identical to previous diagnostics; exact bank alignment/vertical datum remain uncertain. Nearby1km rise envelopes are secondary mapping sensitivity only and do not change registered point-based gates.')
 (OUT/'hydraulic_verdict.json').write_text(json.dumps(report,indent=2))
 print(extent.to_string(index=False));print(gauges.to_string(index=False));print(json.dumps(report,indent=2))
