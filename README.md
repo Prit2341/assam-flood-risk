@@ -2,8 +2,6 @@
 
 A thesis project that predicts floods in Assam, India. It forecasts rain, estimates which areas are likely to flood, simulates how the water spreads, and runs a fast AI copy of that simulation so flood maps can be produced in seconds instead of minutes.
 
-This is Phase 3 of a series. Phase 1 developed the method on Sri Lanka, and Phase 2 tested it on Arunachal Pradesh.
-
 ## How it works
 
 The project has four parts. Each one feeds the next.
