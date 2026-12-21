@@ -30,13 +30,13 @@ Most of the simulation work is in **Sivasagar**.
 |---|---|
 | Rainfall forecast | Done and frozen as v1 (`releases/rainfall_v1/`). Heavy-rain ranges get less reliable 4 to 6 hours ahead in Sivasagar and Karimganj. |
 | Flood susceptibility | Done. Working model is "H6", with held-out AUC 0.94 to 0.97. |
-| Teacher (HEC-RAS) | Built and frozen as version **E7**. It catches the large late-July flood fairly well but over-floods the early days. It has not yet reached the accuracy target against real satellite flood maps (CSI 0.30). |
+| Teacher (HEC-RAS) | Final version **E7**. It catches the large late-July flood fairly well (CSI 0.38) but over-floods flat farmland in the small early flood (CSI 0.08). It did not reach the accuracy target (CSI 0.30); this is recorded as a limitation. |
 | Student (GNN) | Done for all four districts. It reproduces at least 70% of the teacher's flooded area in every district. |
-| Live simulator | Working (see below). |
+| Live simulator | Working for all four districts (Sivasagar, Nagaon and Morigaon, Karimganj; one area loaded at a time). Live rain runs without a time limit, but after 4 days (96 h) the student shows much less water than HEC-RAS, so that part is a low estimate. |
 
-**What is being worked on now:** improving the teacher. Since November, more than ten changes have been tried (finer mesh, river channel coupling, terrain fixes, more hill runoff, wetter rain). None passed the accuracy checks fixed in advance, so E7 is still the teacher. Two tests are still to run: one that was stopped partway (L1-C), and a switch of HEC-RAS's equation set.
+**Teacher work closed (18 Dec 2026):** more than 15 changes were tested (finer mesh, river channel coupling, terrain fixes, drains, rain and loss changes, more hill runoff). None passed the accuracy checks fixed in advance, so E7 is the final teacher. Its over-flooding on 17 Jul was confirmed as a real model error by the satellite map, a radar before-and-after check and the official ASDMA flood bulletin. Full write-up: docs/teacher_limitation_2026-12-18.md.
 
-**Why the teacher is hard to improve:** the floodplain is very flat, so small terrain errors move water a long way. River depth surveys, drainage structure details and observed river discharge are not publicly available for this area.
+**Why the teacher cannot be improved further with public data:** the floodplain is very flat, and the free terrain map's height error on farmland is larger than the depth of the wrongly placed water. Accurate heights (lidar), drain and culvert maps, river depth surveys and observed river discharge are not publicly available for this area.
 
 ## Honest limits
 
@@ -47,7 +47,7 @@ Most of the simulation work is in **Sivasagar**.
 
 ## Running things
 
-**Live flood simulator** (student-driven, rain slider and replays of test storms):
+**Live flood simulator** (student-driven, area selector, rain slider and replays of test storms; `--check <area>` scores an area):
 
 ```bash
 python -u twin_viewer/server.py

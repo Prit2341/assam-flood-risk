@@ -185,28 +185,19 @@ def layer_png(district: str, name: str, date: str = Query(default=None)):
         lab[lab == 255] = np.nan
         return Response(_png(lab, None, 0, 1, categorical={0: (148, 163, 184, 90), 1: (220, 38, 38, 230)}),
                         media_type="image/png")
-    if name in ("ml_h2_rel", "ml_h5_rel", "ml_h6_rel"):
+    if name == "ml_h6_rel":
         # percentile rank of each cell within this date: shows WHERE is most prone on any date, not how much floods
-        a = {"ml_h2_rel": _h2_prob, "ml_h5_rel": _h5_map, "ml_h6_rel": _h6_map}[name](d, date)
+        a = _h6_map(d, date)
         v = ~np.isnan(a)
         r = np.full(a.shape, np.nan)
         r[v] = (np.argsort(np.argsort(a[v])) + 0.5) / v.sum()
         return Response(_png(r, "susc", 0, 1), media_type="image/png")
-    if name in ("ml_h2", "ml_h5", "ml_h6"):
-        a = {"ml_h2": _h2_prob, "ml_h5": _h5_map, "ml_h6": _h6_map}[name](d, date)
+    if name == "ml_h6":
+        a = _h6_map(d, date)
         # one fixed LOG scale for every date, 0.01% .. 50%: probabilities span ~4 orders of magnitude (dry-day median
         # ~1e-4, flood-day median ~0.12), so a linear scale painted every dry-day cell the same pale colour
         lg = np.log10(np.clip(a, 1e-4, 0.5))
         return Response(_png(lg, "susc", -4, np.log10(0.5)), media_type="image/png")
-    if name == "ahp_dynamic":
-        a, _ = _ahp_map(d, date)
-        return Response(_png(a, "susc", 1, 5), media_type="image/png")
-    m = DYN / "maps" / f"{d}_{date}_{name}.tif"
-    if m.exists():
-        with rasterio.open(m) as s:
-            a = s.read(1).astype(float)
-            a[a == s.nodata] = np.nan
-        return Response(_png(a, "susc", 0, np.nanpercentile(a, 99)), media_type="image/png")
     raise HTTPException(404, f"layer {name} not available")
 
 
@@ -427,48 +418,25 @@ def _h6_map(d, date):
 
 @router.get("/map/{district}")
 def map_meta(district: str, date: str):
-    """Bounds + which overlays exist for this district/date, plus the AHP summary for that date."""
+    """Bounds and best-model (H6) summary for this district/date."""
     d = _d(district)
     S, usable, tr = _static(d)
-    score, info = _ahp_map(d, date)
-    v = score[~np.isnan(score)]
-    cls = np.digitize(v, [2, 2.75, 3.5, 4.25])          # 5 equal-width classes on the 1-5 index scale
+    _, info = _ahp_map(d, date)
     out = {"district": d, "date": date, "bounds": _bounds(tr, usable.shape), **info,
-           "ahp_class_pct": {n: round(float((cls == i).mean() * 100), 1)
-                             for i, n in enumerate(["very low", "low", "moderate", "high", "very high"])},
+           "model": "H6",
            "observed_available": (DYN / "labels" / d / f"{date}.npz").exists(),
-           "h2_available": (H2_DIR / f"h2_without_{pd.Timestamp(date).year}.json").exists(),
-           "h5_available": _h5_available(d, pd.Timestamp(date).year),
-           "h6_available": _h6_available(d, pd.Timestamp(date).year),
-           "ml_maps": sorted(p.stem.split("_")[-1] for p in (DYN / "maps").glob(f"{d}_{date}_*.tif")) if (DYN / "maps").exists() else []}
+           "h6_available": _h6_available(d, pd.Timestamp(date).year)}
     if out["observed_available"]:
         lab = np.load(DYN / "labels" / d / f"{date}.npz")["label"]
         o = lab != 255
         out["observed_flood_pct"] = round(float((lab[o] == 1).mean() * 100), 2)
-        sc = score[o & ~np.isnan(score)]
-        y = lab[o & ~np.isnan(score)]
-        if 0 < y.mean() < 1:
+        if 0 < (lab[o] == 1).mean() < 1:
             from sklearn.metrics import roc_auc_score
-            out["ahp_auc_this_scene"] = round(float(roc_auc_score(y, sc)), 3)
-            try:
-                h2 = _h2_prob(d, date)
-                ok = o & ~np.isnan(h2)
-                out["h2_auc_this_scene"] = round(float(roc_auc_score(lab[ok], h2[ok])), 3)
-                out["h2_mean_prob_pct"] = round(float(np.nanmean(h2[ok]) * 100), 2)
-            except HTTPException:
-                pass
             try:
                 h6 = _h6_map(d, date)
                 ok = o & ~np.isnan(h6)
                 out["h6_auc_this_scene"] = round(float(roc_auc_score(lab[ok], h6[ok])), 3)
                 out["h6_mean_prob_pct"] = round(float(np.nanmean(h6[ok]) * 100), 2)
-            except HTTPException:
-                pass
-            try:
-                h5 = _h5_map(d, date)
-                ok = o & ~np.isnan(h5)
-                out["h5_auc_this_scene"] = round(float(roc_auc_score(lab[ok], h5[ok])), 3)
-                out["h5_mean_prob_pct"] = round(float(np.nanmean(h5[ok]) * 100), 2)
             except HTTPException:
                 pass
     return out
