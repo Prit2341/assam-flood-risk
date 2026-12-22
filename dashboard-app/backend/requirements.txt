@@ -1,0 +1,15 @@
+# versions this backend was last run with (22 Dec 2026)
+fastapi==0.139.0
+uvicorn[standard]==0.47.0
+httpx==0.28.1
+python-dotenv==1.2.2
+numpy==2.5.3
+pandas==3.0.2
+pyarrow==24.0.0
+scipy==1.17.1
+scikit-learn==1.8.0
+xgboost==3.3.0
+rasterio==1.5.0
+shapely==2.1.2
+matplotlib==3.10.9
+pillow==12.2.0

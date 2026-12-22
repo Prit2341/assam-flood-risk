@@ -8,9 +8,9 @@ Regions (one in memory at a time, switched from the page):
   karimganj  Same as kopili.
 The student is direct (no hour-to-hour state): depth at hour t depends on the mesh and the rain up to t. It was trained on 96 h windows only.
 Past hour 96 the page sends only the last 96 h of rain (fixed input window, TASK.md 18 Dec 2026)."""
-import os, sys, json, time, gzip, gc
+import os, sys, json, time, gzip, gc, threading, traceback, contextlib
 from pathlib import Path
-from http.server import HTTPServer, SimpleHTTPRequestHandler
+from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 
 ROOT = Path(__file__).resolve().parents[1]
 WEB = ROOT / "twin_viewer/web"
@@ -54,10 +54,20 @@ class Region:
         os.environ.update(GNN_SUFFIX="_e7", GNN_SEED="5", GNN_W="4,6", GNN_DECBIAS="0.05", GNN_FEATS="1", GNN_RUNS="runs_e7", GNN_STATIC="static_graph_e7.npz")
         if cfg["tables"]: os.environ["GNN_TABLES_HDF"] = cfg["tables"]
         else: os.environ.pop("GNN_TABLES_HDF", None)
+        cache_dir = ROOT / "twin_viewer/cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
         train = ROOT / "scripts" / cfg["script"] / "26_train_direct.py"
-        code = train.read_text(); argv = sys.argv; sys.argv = ["x", "0", "999", "0", "20", "cont"]
+        self.drop_old_cache(cache_dir, train)
+        feat_cache = cache_dir / f"{key}_feats_v1.npz"
+        disp_cached = all((cache_dir / f"{key}_{suf}").exists() for suf in ("meta_v1.json", "disp_v1.npz", "grid_v1.gz", "grid2_v1.gz"))
+        code = train.read_text(); pre = code[:code.index("train_ids = list")]
+        if not CHECK and feat_cache.exists() and disp_cached:
+            keep_ids = repr({sid for sid, _ in cfg["storms"]})
+            pre = pre.replace("ev = ev[ev.id.isin(have)].head(maxev)", f"ev = ev[ev.id.isin({keep_ids})]")
+            pre = pre.replace("if CONT:\n", "if False:\n")
+        argv = sys.argv; sys.argv = ["x", "0", "999", "0", "20", "cont"]
         G = {"__file__": str(train), "__name__": "student_preamble"}
-        exec(compile(code[:code.index("train_ids = list")], str(train), "exec"), G)
+        exec(compile(pre, str(train), "exec"), G)
         sys.argv = argv; self.G = G; late_imports()
         Net, self.DATA, self.CUM, self.ev, self.feats, D, N, self.dev = (G[k] for k in ("Net", "DATA", "CUM", "ev", "feats", "D", "N", "dev"))
         self.D, self.N, self.zmin, self.xy = D, N, G["zmin"], G["xy"]
@@ -69,19 +79,42 @@ class Region:
             self.W, self.TAU, members, self.test_logged = 1.0, cfg["tau"], cfg["members"], None
         self.nets = []
         for tag in members:
-            m = Net().to(self.dev); m.load_state_dict(torch.load(D / f"gnn_{tag}.pt", map_location=self.dev)); m.eval(); self.nets.append(m)
-        # training range of every rain input (used for the out-of-range warning); analogue library only for the hybrid
-        X, Y = [], []
-        for i in self.ev[self.ev.split == "train"].id:
-            depth, rain = self.DATA[i]
-            for t in range(depth.shape[0]):
-                X.append(self.feats(rain.numpy(), self.CUM[i], t, depth.shape[0]).cpu().numpy())
-                if self.hybrid: Y.append(depth[t].numpy().astype("float16"))
-        X = np.array(X); self.LO, self.HI = X.min(0), X.max(0)
-        if self.hybrid:
-            self.Y = np.stack(Y); self.MU, self.SD = X.mean(0), X.std(0) + 1e-6; self.XN = (X - self.MU) / self.SD
-        self.build_display()
-        print(f"[{key}] loaded in {time.time() - t_load:.0f} s: {N} cells, {len(self.nets)} networks" + (f" + {len(X)} analogue hours" if self.hybrid else ""), flush=True)
+            m = Net().to(self.dev); m.load_state_dict(torch.load(D / f"gnn_{tag}.pt", map_location=self.dev, weights_only=True)); m.eval(); self.nets.append(m)
+        if feat_cache.exists():
+            fc = np.load(feat_cache)
+            self.LO, self.HI = fc["LO"], fc["HI"]
+            if self.hybrid:
+                self.Y, self.MU, self.SD, self.XN = fc["Y"], fc["MU"], fc["SD"], fc["XN"]
+            n_analogue = len(self.XN) if self.hybrid else 0
+        else:
+            # training range of every rain input (used for the out-of-range warning); analogue library only for the hybrid
+            X, Y = [], []
+            for i in self.ev[self.ev.split == "train"].id:
+                depth, rain = self.DATA[i]
+                for t in range(depth.shape[0]):
+                    X.append(self.feats(rain.numpy(), self.CUM[i], t, depth.shape[0]).cpu().numpy())
+                    if self.hybrid: Y.append(depth[t].numpy().astype("float16"))
+            X = np.array(X); self.LO, self.HI = X.min(0), X.max(0)
+            if self.hybrid:
+                self.Y = np.stack(Y); self.MU, self.SD = X.mean(0), X.std(0) + 1e-6; self.XN = (X - self.MU) / self.SD
+                np.savez(feat_cache, LO=self.LO, HI=self.HI, Y=self.Y, MU=self.MU, SD=self.SD, XN=self.XN)
+            else:
+                np.savez(feat_cache, LO=self.LO, HI=self.HI)
+            n_analogue = len(X)
+        self.build_display(cache_dir)
+        print(f"[{key}] loaded in {time.time() - t_load:.1f} s: {N} cells, {len(self.nets)} networks" + (f" + {n_analogue} analogue hours" if self.hybrid else ""), flush=True)
+
+    def drop_old_cache(self, cache_dir, train):
+        """Delete this region's cached files if any file they are built from (terrain, mesh, storms, outlines) is newer; they are rebuilt on this load."""
+        made = list(cache_dir.glob(f"{self.key}_*_v1.*"))
+        if not made: return
+        base = ROOT / "digital_twin" / self.cfg["dir"]; sur, data = base / "surrogate", base / "data"
+        src = [train, ROOT / "data/boundaries/assam_districts.geojson", *(sur / "runs_e7").glob("*.npz"), *(sur / n for n in ("events.csv", "static_graph_e7.npz", "batch_e7.log")),
+               *(data / n for n in ("boundary_utm46n.gpkg", "dem_filled.tif", "stream_mask.tif", "d8_pointer_full.tif"))]
+        oldest = min(f.stat().st_mtime for f in made); newer = [f.name for f in src if f.exists() and f.stat().st_mtime > oldest]
+        if newer:
+            print(f"[{self.key}] cache is older than {', '.join(newer[:3])}: rebuilding it", flush=True)
+            for f in made: f.unlink()
 
     @torch.no_grad()
     def student(self, rain, cum, t):
@@ -118,7 +151,22 @@ class Region:
             print("CHECK PASS")
         return dict(zip(("POD", "precision", "CSI", "ratio"), [float(x) for x in got]))
 
-    def build_display(self):
+    def build_display(self, cache_dir=None):
+        if cache_dir is not None:
+            meta_p = cache_dir / f"{self.key}_meta_v1.json"
+            disp_p = cache_dir / f"{self.key}_disp_v1.npz"
+            grid_p = cache_dir / f"{self.key}_grid_v1.gz"
+            grid2_p = cache_dir / f"{self.key}_grid2_v1.gz"
+            if meta_p.exists() and disp_p.exists() and grid_p.exists() and grid2_p.exists():
+                self.META = json.loads(meta_p.read_text(encoding="utf-8"))
+                self.META.update(label=self.cfg["label"], regions={k: v["label"] for k, v in REGIONS.items()}, cutoff=self.TAU, weight=self.W, found=self.cfg["found"], ntest=self.cfg["ntest"])   # settings, not cached data
+                self.GRID = grid_p.read_bytes()
+                self.GRID2 = grid2_p.read_bytes()
+                dp = np.load(disp_p)
+                self.fa, self.fb, self.dist, self.e, self.nface, self.area, self.Minv = (
+                    dp["fa"], dp["fb"], dp["dist"], dp["e"], dp["nface"], dp["area"], dp["Minv"]
+                )
+                return
         cfg, N, xy, zmin, D = self.cfg, self.N, self.xy, self.zmin, self.D
         data = ROOT / "digital_twin" / cfg["dir"] / "data"
         # ---- display grid (Web Mercator, about 150 m on the ground): mesh cell of each pixel and its height on dem_filled.tif (the scoring terrain)
@@ -184,6 +232,11 @@ class Region:
             for part in getattr(g, "geoms", [g]):
                 dlines.append(dict(name=name, line=[[round(y_, 5), round(x_, 5)] for x_, y_ in part.exterior.coords]))
         self.META.update(nx2=nx2, ny2=ny2, merc=[x0, y1, res2], rivers=self.river_lines(data), outline=outline, districts=dlines)
+        if cache_dir is not None:
+            (cache_dir / f"{self.key}_meta_v1.json").write_text(json.dumps(self.META), encoding="utf-8")
+            (cache_dir / f"{self.key}_grid_v1.gz").write_bytes(self.GRID)
+            (cache_dir / f"{self.key}_grid2_v1.gz").write_bytes(self.GRID2)
+            np.savez(cache_dir / f"{self.key}_disp_v1.npz", fa=self.fa, fb=self.fb, dist=self.dist, e=self.e, nface=self.nface, area=self.area, Minv=self.Minv)
 
     def river_lines(self, data):
         with rasterio.open(data / "stream_mask.tif") as r:
@@ -233,22 +286,106 @@ class Region:
         return u16(scored) + u16(h) + i16(uv[:, 0]) + i16(uv[:, 1]), v.sum()
 
 
+    def fine(self, district, step=0.0003):
+        """About 30 m grid of one district for the 3D view, regular in longitude/latitude: mesh cell and terrain height (cm) of each pixel, so the page can draw
+        water surface minus terrain. Same terrain and nearest-cell rule as the flooded-area score. Returns (header, gzipped body)."""
+        if not hasattr(self, "fines"): self.fines = {}
+        if district in self.fines: return self.fines[district]
+        f = ROOT / f"twin_viewer/cache/{self.key}_{district}_fine_v1.npz"
+        if f.exists():
+            d = np.load(f); out = json.loads(str(d["head"])), d["body"].tobytes()
+        else:
+            rings = [[(lo, la) for la, lo in d["line"]] for d in self.META["districts"] if d["name"] == district]
+            x, y = np.concatenate(rings).T
+            west, north = x.min(), y.max(); nx, ny = int(np.ceil((x.max() - west) / step)), int(np.ceil((north - y.min()) / step)); tf = from_origin(west, north, step, step)
+            data = ROOT / "digital_twin" / self.cfg["dir"] / "data"
+            z = np.full((ny, nx), np.nan, "float32")
+            with rasterio.open(data / "dem_filled.tif") as r:
+                reproject(rasterio.band(r, 1), z, src_nodata=r.nodata, dst_transform=tf, dst_crs="EPSG:4326", dst_nodata=np.nan, resampling=Resampling.bilinear)
+            basin = gpd.read_file(data / "boundary_utm46n.gpkg").to_crs(4326).geometry.iloc[0]
+            shapes = [dict(type="Polygon", coordinates=[r]) for r in rings]
+            ok = geometry_mask(shapes, out_shape=(ny, nx), transform=tf, invert=True) & geometry_mask([basin], out_shape=(ny, nx), transform=tf, invert=True) & np.isfinite(z)
+            rr, cc = np.nonzero(ok); ux, uy = Transformer.from_crs(4326, 32646, always_xy=True).transform(west + (cc + 0.5) * step, north - (rr + 0.5) * step)
+            cell = np.full((ny, nx), 65535, "<u2"); cell[rr, cc] = cKDTree(self.xy).query(np.c_[ux, uy], workers=-1)[1]
+            zcm = np.where(ok, np.clip(np.round(np.nan_to_num(z) * 100), 0, 65535), 0).astype("<u2")
+            head = dict(west=float(west), north=float(north), step=step, nx=nx, ny=ny); out = head, gzip.compress(cell.tobytes() + zcm.tobytes(), 3)
+            np.savez(f, head=json.dumps(head), body=np.frombuffer(out[1], "u1"))
+        self.fines[district] = out
+        return out
+
+    def worst(self, p, inside, n=5, block=33):
+        """The n worst 5 km squares inside a district, ranked by the water standing on them (mean depth over the whole square, only pixels deeper than 10 cm counted)."""
+        c, z, _ = self.pix; m = self.META; dep = (p[c] + self.zmin[c].astype("float32") - z) * (p[c] > 0); dep = np.where(dep > 0.1, dep, 0)
+        by, bx = self.pix_rc[0] // block, self.pix_rc[1] // block; key = (by * 10000 + bx)[inside]; u, inv = np.unique(key, return_inverse=True)
+        tot = np.bincount(inv, dep[inside]); wet = np.bincount(inv, dep[inside] > 0); cnt = np.bincount(inv)
+        x0, y1, res2 = m["merc"]; res = res2 * 150 / 250; ll = Transformer.from_crs(3857, 4326, always_xy=True); out = []
+        for i in np.argsort(-tot)[:n]:
+            if wet[i] == 0: break
+            row, col = self.pix_rc[0][inside][inv == i], self.pix_rc[1][inside][inv == i]; w = dep[inside][inv == i]   # marker at the centre of the water, not of the square
+            lon, lat = ll.transform(x0 + (np.average(col, weights=w) + 0.5) * res, y1 - (np.average(row, weights=w) + 0.5) * res)
+            near = self.circ[inside][inv == i]; near = near[(near >= 0) & (w > 0)]; circle = self.circ_names[np.bincount(near).argmax()] if len(near) else None
+            out.append(dict(circle=circle, lat=round(lat, 5), lon=round(lon, 5), flooded_km2=round(float(wet[i] * m["pixel_km2"]), 1), size_km2=round(float(cnt[i] * m["pixel_km2"]), 1),
+                            mean_depth_m=round(float(tot[i] / wet[i]), 2)))
+        return out
+
+    def circles(self, p, inside, min_km2=20):
+        """Flooding of every revenue circle inside a district, the largest flooded share first. Slivers of neighbouring circles (< min_km2) are left out."""
+        c, z, _ = self.pix; km2 = self.META["pixel_km2"]; dep = (p[c] + self.zmin[c].astype("float32") - z) * (p[c] > 0); wet = dep > 0.1; out = []
+        for i, name in enumerate(self.circ_names):
+            a = inside & (self.circ == i); size = a.sum() * km2
+            if size < min_km2: continue
+            w = wet & a; f = w.sum() * km2
+            out.append(dict(circle=name, flooded_km2=round(float(f), 1), size_km2=round(float(size)), flooded_pct=round(float(f / size * 100), 1), mean_depth_m=round(float(dep[w].mean()), 2) if w.any() else 0.0))
+        return sorted(out, key=lambda x: -x["flooded_pct"])
+
+    def run(self, rain):
+        """Flooded area (km2, pixels with more than 10 cm of water, same rule as the page) for every hour 0..96, per district and for the whole model area."""
+        m = self.META; nx, ny, zmin = m["nx"], m["ny"], self.zmin.astype("float32")
+        if not hasattr(self, "pix"):
+            raw = gzip.decompress(self.GRID); cell = np.frombuffer(raw, "<i4", nx * ny).reshape(ny, nx); z = np.frombuffer(raw, "<f4", nx * ny, nx * ny * 4).reshape(ny, nx)
+            x0, y1, res2 = m["merc"]; tf = from_origin(x0, y1, res2 * 150 / 250, res2 * 150 / 250); ok = cell >= 0
+            merc = Transformer.from_crs(4326, 3857, always_xy=True); masks = {}
+            for d in m["districts"]:
+                ring = [merc.transform(lo, la) for la, lo in d["line"]]
+                a = geometry_mask([dict(type="Polygon", coordinates=[ring])], out_shape=(ny, nx), transform=tf, invert=True)[ok]
+                masks[d["name"]] = masks.get(d["name"], False) | a
+            self.pix = cell[ok], z[ok], masks; self.pix_rc = np.nonzero(ok)
+            g = gpd.read_file(ROOT / "data/boundaries/circles.geojson").to_crs(3857); self.circ_names = list(g.circle); self.circ = np.full(int(ok.sum()), -1, "int16")   # revenue circle of each pixel
+            for i, geom in enumerate(g.geometry): self.circ[geometry_mask([geom], out_shape=(ny, nx), transform=tf, invert=True)[ok]] = i
+        c, z, masks = self.pix; cum = np.cumsum(rain); km2 = m["pixel_km2"]
+        area = {k: [] for k in (*masks, "model_area")}; bad = {}; top = {}
+        for t in range(T):
+            p, b = self.student(rain, cum, t); p = np.maximum(p, 0); p = p * (p > self.TAU)
+            wet = (p[c] > 0) & (p[c] + zmin[c] - z > 0.1)
+            for k, a in masks.items():
+                area[k].append(round(float((wet & a).sum() * km2), 1))
+                if area[k][-1] > max(area[k][:-1], default=0): top[k] = p
+            area["model_area"].append(round(float(wet.sum() * km2), 1))
+            if t:
+                for k in b: bad.setdefault(k, []).append(t)
+        return dict(region=self.key, flooded_km2=area, size_km2={**{k: round(float(a.sum() * km2)) for k, a in masks.items()}, "model_area": round(len(c) * km2)},
+                    worst={k: dict(peak=self.worst(top[k], a) if k in top else [], end=self.worst(p, a)) for k, a in masks.items()},
+                    circles={k: dict(peak=self.circles(top[k], a) if k in top else [], end=self.circles(p, a)) for k, a in masks.items()}, out_of_range=bad, train_max_hour=m["train_max_hour"], train_max_total=m["train_max_total"])
+
+
 REG = None
+REG_LOCK = threading.Lock()  # held while an area loads and while a step is computed: requests wait for a switch, and the old area is free before the new one loads
 
 
-def use(key):
-    """Load a region, dropping the previous one first (memory)."""
+def use(key, locked=False):
+    """Load a region, dropping the previous one first (memory). locked=True: the caller already holds REG_LOCK."""
     global REG
-    if REG is not None and REG.key == key: return REG
-    REG = None; gc.collect()
-    if torch.cuda.is_available(): torch.cuda.empty_cache()
-    REG = Region(key); return REG
+    with contextlib.nullcontext() if locked else REG_LOCK:
+        if REG is not None and REG.key == key: return REG
+        REG = None; gc.collect()
+        if torch.cuda.is_available(): torch.cuda.empty_cache()
+        REG = Region(key); return REG
 
 
-if CHECK:
-    use(ARGS[0] if ARGS and ARGS[0] in REGIONS else "sivasagar").check(); sys.exit(0)
-
-use("sivasagar")
+if __name__ == "__main__":
+    if CHECK:
+        use(ARGS[0] if ARGS and ARGS[0] in REGIONS else "sivasagar").check(); sys.exit(0)
+    use("sivasagar")
 
 
 class Handler(SimpleHTTPRequestHandler):
@@ -265,23 +402,56 @@ class Handler(SimpleHTTPRequestHandler):
         self.end_headers(); self.wfile.write(body)
 
     def do_GET(self):
-        if self.path == "/api/meta": return self.send(json.dumps(REG.META).encode(), "application/json")
-        if self.path == "/api/grid2": return self.send(REG.GRID2, "application/octet-stream", [("Content-Encoding", "gzip")])
-        if self.path == "/api/grid": return self.send(REG.GRID, "application/octet-stream", [("Content-Encoding", "gzip")])
-        return super().do_GET()
+        if self.path not in ("/api/meta", "/api/grid", "/api/grid2"): return super().do_GET()
+        with REG_LOCK:
+            if REG is None: body = None  # the last load failed
+            else: body = dict(meta=REG.META, grid=REG.GRID, grid2=REG.GRID2)[self.path[5:]]
+        if body is None: return self.send_error(503)
+        if self.path == "/api/meta": return self.send(json.dumps(body).encode(), "application/json")
+        self.send(body, "application/octet-stream", [("Content-Encoding", "gzip")])
 
     def do_POST(self):
         try:
             q = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         except (KeyError, ValueError, TypeError):
             return self.send_error(400)
+        if self.path == "/api/fine":
+            try:
+                with REG_LOCK:
+                    if REG is None or q.get("region") != REG.key: return self.send_error(409)
+                    if q.get("district") not in [d["name"] for d in REG.META["districts"]]: return self.send_error(400)
+                    head, body = REG.fine(q["district"])
+            except Exception:
+                traceback.print_exc(); return self.send_error(503)
+            return self.send(body, "application/octet-stream", [("Content-Encoding", "gzip"), ("X-Grid", json.dumps(head))])
         if self.path == "/api/region":
             if q.get("region") not in REGIONS: return self.send_error(400)
-            use(q["region"]); return self.send(json.dumps(dict(ok=True, region=REG.key)).encode(), "application/json")
+            try: use(q["region"])
+            except Exception:
+                traceback.print_exc(); return self.send_error(503)
+            return self.send(json.dumps(dict(ok=True, region=q["region"])).encode(), "application/json")
+        if self.path == "/api/run":  # whole 96 h scenario in one call (used by the assistant); leaves the asked area loaded
+            try:
+                rain = np.asarray(q["rain"], "float32")
+                assert q["region"] in REGIONS and rain.shape == (T,) and np.isfinite(rain).all()
+            except (KeyError, ValueError, AssertionError, TypeError): return self.send_error(400)
+            rain = np.clip(rain, 0, 50); rain[0] = 0
+            try:
+                with REG_LOCK: out = use(q["region"], locked=True).run(rain)
+            except Exception:
+                traceback.print_exc(); return self.send_error(503)
+            return self.send(json.dumps(out).encode(), "application/json")
         if self.path != "/api/step": return self.send_error(404)
+        with REG_LOCK: code, body, extra = self.step(q)
+        if code != 200: return self.send_error(code)
+        self.send(body, "application/octet-stream", extra)
+
+    def step(self, q):
+        """One student step for the loaded area: status, body, extra headers. Call with REG_LOCK held."""
         R = REG
+        if R is None: return 503, None, None  # the last load failed
         try:
-            if q.get("region") and q["region"] != R.key: return self.send_error(409)  # page and server disagree on the region
+            if q.get("region") and q["region"] != R.key: return 409, None, None  # page and server disagree on the region
             sid, t = q.get("storm"), int(q["hour"])
             assert 0 <= t < T
             if sid:
@@ -293,7 +463,7 @@ class Handler(SimpleHTTPRequestHandler):
                 rain[0] = 0
                 cum = np.cumsum(rain)
         except (KeyError, ValueError, AssertionError, TypeError):
-            return self.send_error(400)
+            return 400, None, None
         t0 = time.perf_counter()
         p, bad = R.student(rain, cum, t)
         ms = (time.perf_counter() - t0) * 1000
@@ -303,8 +473,9 @@ class Handler(SimpleHTTPRequestHandler):
         if sid:  # HEC-RAS for the same storm and hour
             teacher = depth[t].numpy(); tbody, tstored = R.pack(teacher, teacher)
             body += tbody; extra.append(("X-Stored-Teacher", f"{tstored:.0f}"))
-        self.send(body, "application/octet-stream", extra)
+        return 200, body, extra
 
 
-print(f"open http://localhost:{PORT}", flush=True)
-HTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+if __name__ == "__main__":
+    print(f"open http://localhost:{PORT}", flush=True)
+    ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()

@@ -26,8 +26,10 @@ app.add_middleware(
 )
 
 from susceptibility import router as susc_router, rain_router
+from agent import router as agent_router
 app.include_router(susc_router)
 app.include_router(rain_router)
+app.include_router(agent_router)
 
 # ── District metadata ─────────────────────────────────────────────────────────
 DISTRICTS = {
