@@ -43,7 +43,7 @@ MTIME_SLACK = 2.0                           # seconds of tolerance between local
 
 GROUPS = {
     # core = derived / irreplaceable (outputs, models, validation products, docs)
-    "core": ["flood_susceptibility", "models", "releases", "docs", "Mid_Sem_phase_1", "dashboard-app", "kb_chroma/db",
+    "core": ["archive", "models", "releases", "docs", "reports", "dashboard-app", "kb_chroma/db",
              "data/dynamic_susceptibility", "data/gfm_*", "data/rainfall_nowcast", "data/nrsc_*", "data/glofas_*",
              "data/basin_delineation", "data/ifi_impacts", "data/hysplit_trajectories", "data/modis_gfd", "data/lulc_*",
              "data/soilgrids*", "data/worldpop", "kb_chroma/*.py", "data/water_level", "data/gfs_test", "data/logs", "data/icechunk_regional_tp"],

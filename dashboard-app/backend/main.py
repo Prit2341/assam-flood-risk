@@ -2,13 +2,11 @@
 Assam Rainfall Forecast — FastAPI backend
 Serves real CSV data from data/rainfall_nowcast/
 """
-import os
 import math
 from pathlib import Path
-from datetime import datetime, date, timedelta
+from datetime import datetime, time
 from typing import Optional
 
-import numpy as np
 import pandas as pd
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -27,9 +25,15 @@ app.add_middleware(
 
 from susceptibility import router as susc_router, rain_router
 from agent import router as agent_router
+from live_rain import router as live_router
+from forecast_map import router as forecastmap_router
+from risk import router as risk_router
 app.include_router(susc_router)
 app.include_router(rain_router)
+app.include_router(forecastmap_router)
 app.include_router(agent_router)
+app.include_router(live_router)
+app.include_router(risk_router)
 
 # ── District metadata ─────────────────────────────────────────────────────────
 DISTRICTS = {
@@ -38,14 +42,6 @@ DISTRICTS = {
     "marigaon":  {"label": "Marigaon",  "lat": 26.2301, "lon": 92.0317, "elev_m": 49,  "river": "Brahmaputra trib."},
     "sivasagar": {"label": "Sivasagar", "lat": 26.9876, "lon": 94.6377, "elev_m": 98,  "river": "Dikhow"},
 }
-
-FLOOD_EVENTS = [
-    {"district": "nagaon",    "start": "2022-06-18", "end": "2022-06-27", "label": "Jun 2022 Kopili flood"},
-    {"district": "karimganj", "start": "2022-06-18", "end": "2022-06-27", "label": "Jun 2022 Kushiyara flood"},
-    {"district": "marigaon",  "start": "2022-06-18", "end": "2022-06-27", "label": "Jun 2022 Kopili breach"},
-    {"district": "karimganj", "start": "2024-06-10", "end": "2024-06-22", "label": "Jun 2024 Karimganj event"},
-    {"district": "sivasagar", "start": "2026-07-16", "end": "2026-07-25", "label": "Jul 2026 Sivasagar ⚠"},
-]
 
 # ── Cache ──────────────────────────────────────────────────────────────────────
 _perf_cache: dict[str, pd.DataFrame] = {}
@@ -106,84 +102,6 @@ def get_districts():
     return result
 
 
-@app.get("/api/performance/{district}")
-def get_performance(district: str):
-    if district not in DISTRICTS:
-        raise HTTPException(404)
-    perf = load_perf(district)
-    rows = []
-    for _, r in perf.iterrows():
-        rows.append({
-            "lead":       int(r["lead"]),
-            "corr":       round(float(r["corr_all"]),  4),
-            "corr_rainy": round(float(r["corr_rainy"]),4),
-            "rmse":       round(float(r["rmse_all"]),  4),
-            "heavy_cov":  round(float(r["heavy_cov"]) * 100, 2),
-            "auc":        round(float(r["auc_gate_heavy"]), 4),
-            "n_test":     int(r["n_test"]),
-        })
-    return rows
-
-
-@app.get("/api/forecast/{district}")
-def get_forecast(
-    district: str,
-    date_str: str = Query(default="2024-06-24", alias="date"),
-    hour:     int  = Query(default=6, ge=0, le=23),
-):
-    if district not in DISTRICTS:
-        raise HTTPException(404)
-
-    perf = load_perf(district)
-    pred_df = load_pred(district)
-
-    issue_dt = datetime.strptime(f"{date_str} {hour:02d}:00:00", "%Y-%m-%d %H:%M:%S")
-    in_test  = date_str >= "2024-01-01"
-
-    horizons = []
-    for lead in range(1, 7):
-        target_dt = issue_dt + timedelta(hours=lead)
-        ph = perf[perf["lead"] == lead].iloc[0]
-        rmse = float(ph["rmse_all"])
-
-        # Real out-of-sample predictions only; no value is shown for dates without one.
-        q50 = q10 = q90 = None
-        model = None
-        if not pred_df.empty:
-            row = pred_df[(pred_df["lead"] == lead) & (pred_df["target_dt"] == target_dt)]
-            if not row.empty:
-                q50 = round(float(row.iloc[0]["q50_final"]), 3)
-                q10 = round(float(row.iloc[0]["q10_ens"]),   3)
-                q90 = round(float(row.iloc[0]["q90_ens"]),   3)
-                model = row.iloc[0]["model"]
-
-        horizons.append({
-            "lead":     lead,
-            "label":    f"h+{lead}",
-            "target_dt": target_dt.isoformat(),
-            "q10":      q10,
-            "q50":      q50,
-            "q90":      q90,
-            "is_real":  q50 is not None,
-            "model":    model,
-        })
-
-    # Event label
-    event = None
-    for ev in FLOOD_EVENTS:
-        if ev["district"] == district and ev["start"] <= date_str <= ev["end"]:
-            event = ev["label"]
-            break
-
-    return {
-        "district":  district,
-        "issue_dt":  issue_dt.isoformat(),
-        "in_test":   in_test,
-        "event":     event,
-        "horizons":  horizons,
-    }
-
-
 @app.get("/api/daycomp/{district}")
 def get_daycomp(
     district: str,
@@ -209,7 +127,7 @@ def get_daycomp(
     if not pred_df.empty:
         sub = pred_df[(pred_df["lead"] == lead) & (pred_df["target_dt"].dt.date == target_date)].set_index("target_dt")
         for h in hours:
-            obs_dt = datetime.combine(target_date, __import__('datetime').time(h, 0))
+            obs_dt = datetime.combine(target_date, time(h, 0))
             if obs_dt in sub.index:
                 r = sub.loc[obs_dt]
                 actual_vals.append(round(float(r["tp_mm"]), 3))
@@ -249,11 +167,6 @@ def get_daycomp(
         "available":   any(v is not None for v in pred_vals),
         "model":       "v1 (base + CNN)" if lead == 1 else "base model",
     }
-
-
-@app.get("/api/events")
-def get_events():
-    return FLOOD_EVENTS
 
 
 @app.get("/health")

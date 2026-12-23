@@ -1,8 +1,8 @@
 # Assam Flood Risk Dashboard
 
-React + FastAPI full-stack app. Version 2 (`frontend-v2/`) has a flood likelihood map per date, a 2D simulation, a 3D view and a flood assistant. The first version (`frontend/`, started with `start.bat`) shows only the map and rainfall.
+React + FastAPI full-stack app. The page (`frontend/`) has a flood likelihood map per date, a 2D simulation, a 3D view and a flood assistant.
 
-## Quick start (v2)
+## Quick start
 
 ```bat
 dashboard-app\start-v2.bat
@@ -14,35 +14,34 @@ It opens three windows. When all three are ready, open http://localhost:5173.
 |---|---|---|
 | `backend/` (FastAPI) | 8000 | map, rainfall, assistant |
 | `twin_viewer/server.py` | 8092 | 2D, 3D, assistant simulations |
-| `frontend-v2/` (Vite) | 5173 | the page |
+| `frontend/` (Vite) | 5173 | the page |
 
-First time only: `pip install -r backend/requirements.txt`, and `npm install` in `frontend-v2/`.
+First time only: `pip install -r backend/requirements.txt`, and `npm install` in `frontend/`.
 
 ## Keys (never commit these files)
 
 - `backend/.env`: `OPENROUTER_API_KEY=...` for the assistant, and `OPENROUTER_MODELS=` with up to 3 model names, tried in order.
-- `frontend-v2/.env.local`: `VITE_CESIUM_ION_TOKEN=...` for 3D terrain and buildings.
+- `frontend/.env.local`: `VITE_CESIUM_ION_TOKEN=...` for 3D terrain and buildings.
 
 ## Flood assistant
 
-`backend/agent.py` gives the language model three tools: `flood_susceptibility` (district, date), `simulate_date` (district, date) and `simulate_what_if` (district, mm, hours). One question uses at most 2 model requests. The page shows the tool results next to the text, so the numbers can be checked.
+`backend/agent.py` gives the language model four tools: `flood_susceptibility` (district, date), `simulate_date` (district, date), `simulate_live` (district) and `simulate_what_if` (district, mm, hours). One question uses at most 2 model requests. The page shows the tool results next to the text, so the numbers can be checked.
 
 ## API endpoints
 
 | Endpoint | Description |
 |---|---|
 | `GET /api/districts` | All 4 districts with h+1 metrics |
-| `GET /api/performance/{district}` | Per-lead corr/rmse/heavy_cov |
-| `GET /api/forecast/{district}?date=&hour=` | 6-horizon forecast (real if ≥2024) |
-| `GET /api/daycomp/{district}?date=&lead=` | 24-hour observed vs. predicted |
-| `GET /api/events` | Flood event windows |
-| `GET /api/rain/evaluation` | Rainfall v1 vs persistence/climatology summary |
 | `GET /api/rain/day/{district}?date=` | 24 hourly values: observed, v1 1-h-ahead, persistence |
+| `GET /api/daycomp/{district}?date=&lead=` | 24-hour observed vs. predicted |
+| `GET /api/rain/evaluation` | Rainfall v1 vs persistence/climatology summary |
 | `GET /api/susc/status` | Label counts, AHP weights, pre-registered criteria and results |
 | `GET /api/susc/dates/{district}` | Dates with a usable Sentinel-1 (GFM) scene |
 | `GET /api/susc/map/{district}?date=` | Map bounds, layers available on that date, observed flood %, per-scene AUC and mean probability for H6 |
 | `GET /api/susc/layer/{district}/{name}.png?date=` | Map overlay PNG (layers below) |
 | `GET /api/susc/rain_window/{district}?date=` | IMERG daily rain for the 10 days up to the date |
+| `GET /api/live/{district}` | Forecast rain per day for 5 days: ECMWF, GFS and the IMD basin range |
+| `GET /api/live/{district}/run` | The live forecast (last 24 h and next 72 h) through the simulator |
 | `GET /api/agent/status` | Key present, model names, requests used today |
 | `POST /api/agent/chat` | One assistant question: text plus result cards |
 | `GET /docs` | FastAPI auto-docs |

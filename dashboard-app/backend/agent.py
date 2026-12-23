@@ -22,6 +22,9 @@ from dotenv import dotenv_values
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+import live_rain as live
+import risk
+import forecast_map
 import susceptibility as susc
 
 HERE = Path(__file__).resolve().parent
@@ -80,6 +83,25 @@ def flood_susceptibility(district, date):
         facts["Flooded in the satellite image"] = f"{info['observed_flood_pct']}% of the area it could see"
     return dict(title=f"Flood likelihood, {d}, {_long(date)}", facts=facts, notes=[],
                 action=dict(type="susc", district=PAGE_ID[d], date=date))
+
+
+def likelihood_forecast(district, days_ahead):
+    d = _district(district)
+    try:
+        _, x = forecast_map.live_map(d, int(days_ahead))
+    except HTTPException as e:
+        raise ToolError(f"No likelihood map for {d}: {e.detail}.")
+    except (TypeError, ValueError):
+        raise ToolError("days_ahead must be 1, 2 or 3.")
+    facts = {"Average flood likelihood": f"{x['mean_prob_pct']}%", "Rain in the 5 days before today": f"{x['rain_past5_mm']} mm"}
+    if x["lead"]:
+        facts["Rain expected before that day"] = f"{x['rain_coming_mm']} mm"
+    notes = [f"Test on 2024-2026 monsoon images: the predicted flooded area is typically off by {x['test']['typical_factor']} times.",
+             f"Large floods come out too low, typically {round(x['test']['big_share_of_seen'] * 100)}% of the area the satellite saw."]
+    if x["out_of_season"]:
+        notes.append("The model was trained on April to October; this date is outside that season, so read it with care.")
+    return dict(title=f"Flood likelihood forecast, {d}, {_long(x['date'])}", facts=facts, notes=notes,
+                action=dict(type="forecast", district=PAGE_ID[d], lead=x["lead"]))
 
 
 @lru_cache(maxsize=3)
@@ -168,13 +190,63 @@ def simulate_what_if(district, rain_mm, hours):
                      {"Rainfall": f"{mm:g} mm in {h} h ({mm / h:.1f} mm/h, even over the basin)"}, ["The ground starts dry and no rain falls afterwards."])
 
 
+def flood_risk(district, date=""):
+    d = _district(district)
+    date = _date(date) if date else None
+    try:
+        rows = risk.circles(d, date)
+    except HTTPException as e:
+        raise ToolError(f"No flood risk for {d}{' on ' + _long(date) if date else ''}: {e.detail}.")
+    what = "average flood likelihood" if date else "of its area usually flooded in the monsoon"
+    facts = {r["circle"]: f"{r['label']} ({r['hazard_pct']}% {what}, vulnerability {r['vulnerability']}, {r['people_per_km2']} people per km²)" + (f"; satellite saw {r['observed_pct']}% flooded" if r["observed_pct"] is not None else "") for r in rows}
+    low = risk.missed(rows)
+    return dict(title=f"Flood risk, {d}, " + (_long(date) if date else "long-term"), facts=facts,
+                notes=["Risk is hazard x vulnerability, with published AHP weights and Census 2011. The classes rank the 21 circles of the four districts against each other; very low does not mean safe."]
+                + ([f"The prediction was too low on this day: the satellite saw at least twice as much water in {', '.join(low)}. Trust the satellite figure."] if low else []),
+                action=dict(type="risk", district=PAGE_ID[d], date=date))
+
+
+def simulate_live(district):
+    d = _district(district)
+    try:
+        g, start, _ = live.window(REGION[d], "ecmwf")
+        gfs = live.window(REGION[d], "gfs")[0]
+        o = live.overview(d)
+    except live.LiveError as e:
+        raise ToolError(str(e))
+    ist = lambda h: f"{start + live.IST + pd.Timedelta(hours=int(h)):%d %b, %H:%M} IST"
+    n = live.PAST_H + 1  # first hour still to come
+    b = o["imd"]
+    ranges = [f"{pd.Timestamp(x['date']):%d %b}: {x['imd']} mm" for x in o["days"] if x["imd"]]
+    facts = {"Rain in the next 3 days": f"{g[n:].sum():.1f} mm (ECMWF), {gfs[n:].sum():.1f} mm (GFS)", "Rain in the last 24 hours": f"{g[1:n].sum():.1f} mm (ECMWF)",
+             "Heaviest hour": f"{g[1:].max():.1f} mm" + (f", {ist(g[1:].argmax() + 1)}" if g.max() > 0 else ""),
+             "IMD forecast": "; ".join(ranges) + f" ({b['basin']})" if ranges else f"No current bulletin (last one: {b['issued'] or 'not readable'})"}
+    notes = ["The rain is a forecast, not a measurement. Checked on June to September 2024-2026, ECMWF gave about 40 to 50% more rain than the satellite estimate on average over the four districts, and heavy days were often missed or falsely predicted.",
+             "The simulation starts dry 24 hours ago, so water already standing is not included."]
+    if g.sum() < 5:
+        notes.insert(0, "Almost no rain is forecast. The model shows a few km² of water even with no rain at all, so read this result as no flooding.")
+    if ranges and not b["same_basin"]:
+        notes.append(f"IMD has no forecast for exactly this basin; {b['basin']} is the nearest one.")
+    r = _simulate(d, g, f"Live forecast, {d}", f"Live forecast in {d}, {ist(0)} to {ist(T - 1)}", facts, notes)
+    if g.sum() < 5:  # that water is model noise: name no worst-hit places
+        r["circles"], r["worst_places"], r["action"]["places"] = [], [], []
+    r["facts"]["When it peaks"] = ist(r["action"]["hour"])
+    r["facts"]["Flooded area at the end"] = r["facts"].pop("Flooded area after 96 h") + f", {ist(T - 1)}"
+    return r
+
+
 _D = {"type": "string", "enum": list(REGION)}
 _DATE = {"type": "string", "description": "YYYY-MM-DD"}
 TOOLS = {
     "flood_susceptibility": (flood_susceptibility, "Flood likelihood map of a district for a date, from the trained susceptibility model and that day's weather.",
                              {"district": _D, "date": _DATE}),
+    "likelihood_forecast": (likelihood_forecast, "Flood likelihood map of a district for the next 1 to 3 days, from the latest satellite, weather and river data. For where flooding is likely in the coming days.",
+                            {"district": _D, "days_ahead": {"type": "integer", "description": "1 tomorrow, 2 or 3 days ahead"}}),
+    "flood_risk": (flood_risk, "Flood risk class of every revenue circle of a district: flood hazard combined with how many and how vulnerable the people are. For questions about risk, vulnerable people or where help is needed most.",
+                   {"district": _D, "date": {"type": "string", "description": "YYYY-MM-DD, or an empty string for the long-term risk"}}),
     "simulate_date": (simulate_date, "Simulate the flooding caused by the real rain of the 4 days up to and including a date. Gives flooded area and the 2D and 3D views.",
                       {"district": _D, "date": _DATE}),
+    "simulate_live": (simulate_live, "Simulate the flooding expected from the live rain forecast: the last 24 hours and the next 3 days. For questions about now, today, tomorrow or the coming days.", {"district": _D}),
     "simulate_what_if": (simulate_what_if, "Simulate an imagined storm: a total rainfall in mm falling evenly over a number of hours. Gives peak flooded area and the 2D and 3D views.",
                          {"district": _D, "rain_mm": {"type": "number", "description": "Total rainfall in mm. If the user gives mm per hour, multiply by the hours."},
                           "hours": {"type": "integer", "description": "How long the rain lasts, 1 to 96"}}),
@@ -190,9 +262,11 @@ Tools
 - If a what-if question lacks the rainfall amount or the duration, ask for it and call no tool.
 - "Which area is worst hit": within one district, the simulation tools return circles (revenue circles, largest flooded share first) and worst_places; to compare districts, call the tool for each district.
 - When the user asks for a 2D or 3D simulation of a date, use simulate_date. The page itself shows the maps, with 2D and 3D buttons under your answer.
-- You cannot forecast future dates. Questions unrelated to floods, rain or this dashboard: say briefly what you can do.
+- For the coming days: use simulate_live for rain, whether it will flood and how much area; use likelihood_forecast when the user asks where flooding is likely or for a likelihood map (1 to 3 days ahead). Both reach 3 days ahead. You cannot forecast later dates. Questions unrelated to floods, rain or this dashboard: say briefly what you can do.
 
 Answer
+- For a live forecast, give the forecast rain, what IMD says, and whether flooding is expected. Say it is a forecast.
+- Likelihood is where water may be; risk also counts the people there. For risk, name the circles in the highest classes and say what drives them (hazard or vulnerability).
 - Use only numbers found in the tool results. Never estimate, calculate or invent a number. If a tool failed, say why.
 - When comparing districts, give flooded area and share of the district, and say if the shares are close.
 - For the worst-hit area, name the first two or three circles with their flooded share and flooded area. If the first ones are within 1 percentage point, say they are close. Then name the first one or two worst_places by their "place" text; these are 5 km squares ranked by standing water, numbered on the maps.
@@ -242,6 +316,7 @@ def _ask(messages, tool_choice):
             msg = "OpenRouter rejected the key. Check it in dashboard-app/backend/.env."
         elif code == 429 and "per-day" in msg:
             msg = "The free limit of 50 requests for today is used up. It resets at 00:00 UTC (05:30 IST)."
+            _used(DAILY_LIMIT - _used())  # OpenRouter counts more than this app saw: show what it says
         elif code == 429:
             msg = "The free models are busy right now. Try again in a minute."
         elif "provider returned error" in msg.lower() or code in (500, 502, 503, 504):
@@ -291,6 +366,31 @@ def _plain(cards):
         out.append(f"{c['title']}: {c['error']}" if "error" in c else
                    f"{c['title']}. " + "; ".join(f"{k}: {v}" for k, v in c["facts"].items()) + ". " + " ".join(c["notes"]))
     return "\n\n".join(out)
+
+
+def _live_district(district):
+    try:
+        return _district(district)
+    except ToolError as e:
+        raise HTTPException(404, str(e))
+
+
+@live.router.get("/{district}")
+def live_overview(district: str):
+    """Daily forecast rain (ECMWF, GFS, IMD) for the page."""
+    try:
+        return live.overview(_live_district(district))
+    except live.LiveError as e:
+        raise HTTPException(502, str(e))
+
+
+@live.router.get("/{district}/run")
+def live_run(district: str):
+    """The live forecast through the simulator, as an assistant card. No language model involved."""
+    try:
+        return simulate_live(_live_district(district))
+    except ToolError as e:
+        raise HTTPException(502, str(e))
 
 
 @router.get("/status")

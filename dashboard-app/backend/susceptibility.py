@@ -169,35 +169,38 @@ DW_COLORS = {0: (65, 155, 223, 220), 1: (57, 125, 73, 220), 2: (136, 176, 83, 22
 
 @router.get("/layer/{district}/{name}.png")
 def layer_png(district: str, name: str, date: str = Query(default=None)):
-    d = _d(district)
+    return Response(_layer(_d(district), name, date), media_type="image/png")
+
+
+@lru_cache(maxsize=64)          # drawing one costs 0.1-0.3 s and the page asks for the same ones again and again
+def _layer(d: str, name: str, date: str | None) -> bytes:
     S, usable, tr = _static(d)
     if name in S:
         a = np.where(usable, S[name], np.nan)
         if name == "lulc":
-            return Response(_png(a, None, 0, 1, categorical=DW_COLORS), media_type="image/png")
+            return _png(a, None, 0, 1, categorical=DW_COLORS)
         lo, hi = np.nanpercentile(a, [2, 98])
-        return Response(_png(a, "viridis" if name != "hand" else "viridis_r", lo, hi), media_type="image/png")
+        return _png(a, "viridis" if name != "hand" else "viridis_r", lo, hi)
     if name == "observed":
         f = DYN / "labels" / d / f"{date}.npz"
         if not f.exists():
             raise HTTPException(404, "no GFM scene for this date")
         lab = np.load(f)["label"].astype(float)
         lab[lab == 255] = np.nan
-        return Response(_png(lab, None, 0, 1, categorical={0: (148, 163, 184, 90), 1: (220, 38, 38, 230)}),
-                        media_type="image/png")
+        return _png(lab, None, 0, 1, categorical={0: (148, 163, 184, 90), 1: (220, 38, 38, 230)})
     if name == "ml_h6_rel":
         # percentile rank of each cell within this date: shows WHERE is most prone on any date, not how much floods
         a = _h6_map(d, date)
         v = ~np.isnan(a)
         r = np.full(a.shape, np.nan)
         r[v] = (np.argsort(np.argsort(a[v])) + 0.5) / v.sum()
-        return Response(_png(r, "susc", 0, 1), media_type="image/png")
+        return _png(r, "susc", 0, 1)
     if name == "ml_h6":
         a = _h6_map(d, date)
         # one fixed LOG scale for every date, 0.01% .. 50%: probabilities span ~4 orders of magnitude (dry-day median
         # ~1e-4, flood-day median ~0.12), so a linear scale painted every dry-day cell the same pale colour
         lg = np.log10(np.clip(a, 1e-4, 0.5))
-        return Response(_png(lg, "susc", -4, np.log10(0.5)), media_type="image/png")
+        return _png(lg, "susc", -4, np.log10(0.5))
     raise HTTPException(404, f"layer {name} not available")
 
 
@@ -372,17 +375,18 @@ def _h6_available(d, year):
     return (H6_DIR / f"h6_without_{year}.json").exists() and _h5_available(d, year)
 
 
-def _prev_scene(d, date):
+def _prev_scene(d, date, before=None, more=None):
     """Past-only previous-scene features (scripts/179): per pixel the GFM state at the most recent usable scene
-    1-30 days before `date` where it was observed, its age, and the previous scene's district flooded fraction."""
+    1-30 days before `date` (and before `before`, the issue day of a forecast map; `more` is a folder of newer scenes) where it was observed, its age, and the previous scene's district flooded fraction."""
     t = pd.Timestamp(date)
-    idx = pd.read_csv(DYN / "labels" / d / "labels_index.csv", parse_dates=["date"])
-    idx = idx[(idx["obs_frac"] >= dyn.MIN_OBS_FRAC) & (idx["date"] < t)].sort_values("date")
+    idx = pd.concat([pd.read_csv(f / "labels_index.csv", parse_dates=["date"]).assign(folder=str(f))
+                     for f in (DYN / "labels" / d, more) if f is not None and (f / "labels_index.csv").exists()]).drop_duplicates("date")
+    idx = idx[(idx["obs_frac"] >= dyn.MIN_OBS_FRAC) & (idx["date"] < pd.Timestamp(before or date))].sort_values("date")
     S, usable, tr = _static(d)
     state = np.full(usable.shape, np.nan, np.float32)
     gap = np.full(usable.shape, np.nan, np.float32)
     for _, r in idx[idx["date"] >= t - pd.Timedelta(days=H6_MAXGAP)].iterrows():
-        lab = np.load(DYN / "labels" / d / f"{r['date']:%Y-%m-%d}.npz")["label"]
+        lab = np.load(Path(r["folder"]) / f"{r['date']:%Y-%m-%d}.npz")["label"]
         seen = lab != 255
         state[seen] = lab[seen] == 1
         gap[seen] = (t - r["date"]).days
@@ -419,7 +423,11 @@ def _h6_map(d, date):
 @router.get("/map/{district}")
 def map_meta(district: str, date: str):
     """Bounds and best-model (H6) summary for this district/date."""
-    d = _d(district)
+    return dict(_map_meta(_d(district), date))
+
+
+@lru_cache(maxsize=64)          # the AHP factor and the scene score took 1-3 s on every visit
+def _map_meta(d: str, date: str) -> dict:
     S, usable, tr = _static(d)
     _, info = _ahp_map(d, date)
     out = {"district": d, "date": date, "bounds": _bounds(tr, usable.shape), **info,
